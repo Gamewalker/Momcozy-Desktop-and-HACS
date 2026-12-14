@@ -12,7 +12,7 @@ import (
 	"avent-webrtc-bridge/pkg/core"
 )
 
-var VERSION = "0.3.1"
+var VERSION = "0.4.0"
 
 func main() {
 	core.InitLogger()
