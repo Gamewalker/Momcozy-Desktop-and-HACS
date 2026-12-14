@@ -42,13 +42,8 @@ type RTPForwarder struct {
 	spsPacket *rtp.Packet
 	ppsPacket *rtp.Packet
 
-	// Timestamp rebasing
-	videoTimeStart time.Time
-	videoSeqStart  uint16
-	videoTsStarted bool
-	audioTimeStart time.Time
-	audioSeqStart  uint16
-	audioTsStarted bool
+	// Output RTP continuity across camera-side reconnects
+	video, audio rtpRebase
 
 	OnBackchannelAudio func(*rtp.Packet)
 }
@@ -114,8 +109,35 @@ func (rf *RTPForwarder) ResetMedia() {
 	rf.firstAudioPacket = true
 	rf.spsPacket = nil
 	rf.ppsPacket = nil
-	rf.videoTsStarted = false
-	rf.audioTsStarted = false
+	rf.video.reset = true
+	rf.audio.reset = true
+}
+
+// rtpRebase keeps one SSRC and continuous sequence numbers and timestamps for
+// RTSP viewers. A replacement WebRTC session starts with new random values;
+// VLC (live555) drops packets whose sequence number is "older" than the last
+// one and maps a timestamp jump to a far-off presentation time, so without
+// this the picture freezes and VLC aborts after 10 s without usable data.
+type rtpRebase struct {
+	started, reset  bool
+	ssrc, tsOff     uint32
+	seqOff, lastSeq uint16
+	lastTs          uint32
+	lastAt          time.Time
+}
+
+func (r *rtpRebase) apply(p *rtp.Packet, rate uint32) {
+	if !r.started {
+		r.started, r.ssrc = true, p.SSRC
+	} else if r.reset {
+		r.seqOff = r.lastSeq + 1 - p.SequenceNumber
+		r.tsOff = r.lastTs + uint32(time.Since(r.lastAt).Seconds()*float64(rate)) - p.Timestamp
+	}
+	r.reset = false
+	p.SSRC = r.ssrc
+	p.SequenceNumber += r.seqOff
+	p.Timestamp += r.tsOff
+	r.lastSeq, r.lastTs, r.lastAt = p.SequenceNumber, p.Timestamp, time.Now()
 }
 
 func (rf *RTPForwarder) SetBackchannelHandler(handler func(*rtp.Packet)) {
@@ -380,6 +402,7 @@ func (rf *RTPForwarder) ForwardVideoPacket(packet *rtp.Packet) {
 	packet.PayloadType = 96
 
 	if rf.isHEVC {
+		rf.video.apply(packet, 90000)
 		rf.forwardVideoData(packet)
 		rf.mutex.Unlock()
 		return
@@ -396,12 +419,19 @@ func (rf *RTPForwarder) ForwardVideoPacket(packet *rtp.Packet) {
 		rf.cacheSTAP(packet)
 	}
 
-	// Before IDR keyframe (5), inject cached SPS/PPS
+	// Before an IDR keyframe (5), inject cached SPS/PPS. They take the IDR's
+	// timestamp and the next sequence numbers; their original, older numbers
+	// would be discarded by the viewer.
 	if nalType == 5 && rf.spsPacket != nil && rf.ppsPacket != nil {
-		rf.forwardVideoData(rf.spsPacket)
-		rf.forwardVideoData(rf.ppsPacket)
+		for _, ps := range []*rtp.Packet{rf.spsPacket.Clone(), rf.ppsPacket.Clone()} {
+			ps.SequenceNumber, ps.Timestamp, ps.Marker = packet.SequenceNumber, packet.Timestamp, false
+			rf.video.apply(ps, 90000)
+			rf.video.seqOff++
+			rf.forwardVideoData(ps)
+		}
 	}
 
+	rf.video.apply(packet, 90000)
 	rf.forwardVideoData(packet)
 	rf.mutex.Unlock()
 }
@@ -500,6 +530,11 @@ func (rf *RTPForwarder) forwardAudioPacket(packet *rtp.Packet) {
 	if !rf.audioAAC && rf.audioClockScale > 1 {
 		packet.Timestamp *= rf.audioClockScale
 	}
+	rate := uint32(16000) // AAC output clock advertised in the SDP
+	if !rf.audioAAC {
+		rate = 8000 * max(rf.audioClockScale, 1)
+	}
+	rf.audio.apply(packet, rate)
 
 	// Serialize packet
 	data, err := packet.Marshal()

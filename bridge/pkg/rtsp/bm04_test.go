@@ -98,3 +98,61 @@ func TestCopyAudioClockMatchesSamples(t *testing.T) {
 		})
 	}
 }
+
+func TestRTPContinuesAcrossCameraReconnect(t *testing.T) {
+	f := NewRTPForwarder()
+	f.isHEVC = true
+	c := &captureConn{}
+	f.AddTCPClient("test", c, 0, 2, 4)
+	f.PlayClient("test")
+	send := func(seq uint16, ts, ssrc uint32) *rtp.Packet {
+		c.Reset()
+		f.ForwardVideoPacket(&rtp.Packet{Header: rtp.Header{Version: 2, SequenceNumber: seq, Timestamp: ts, SSRC: ssrc}, Payload: []byte{1}})
+		got := &rtp.Packet{}
+		if err := got.Unmarshal(c.Bytes()[4:]); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	before := send(40000, 900000, 7)
+	f.ResetMedia()
+	f.isHEVC = true
+	// The replacement session restarts with lower, unrelated values.
+	after := send(12, 3000, 99)
+	next := send(13, 6000, 99)
+	if after.SSRC != 7 || after.SequenceNumber != 40001 || int32(after.Timestamp-before.Timestamp) < 0 {
+		t.Fatalf("discontinuous after reconnect: %+v", after.Header)
+	}
+	if next.SequenceNumber != 40002 || next.Timestamp-after.Timestamp != 3000 {
+		t.Fatalf("relative timing lost: %+v", next.Header)
+	}
+}
+
+func TestInjectedParameterSetsGetFreshSequenceNumbers(t *testing.T) {
+	f := NewRTPForwarder()
+	c := &captureConn{}
+	f.AddTCPClient("test", c, 0, 2, 4)
+	f.PlayClient("test")
+	for i, nal := range []byte{0x67, 0x68, 0x65} { // SPS, PPS, IDR
+		f.ForwardVideoPacket(&rtp.Packet{Header: rtp.Header{Version: 2, SequenceNumber: uint16(100 + i), Timestamp: 5000, SSRC: 1}, Payload: []byte{nal, 0}})
+	}
+	var seqs []uint16
+	for b := c.Bytes(); len(b) >= 4; {
+		n := int(b[2])<<8 | int(b[3])
+		got := &rtp.Packet{}
+		if err := got.Unmarshal(b[4 : 4+n]); err != nil {
+			t.Fatal(err)
+		}
+		seqs = append(seqs, got.SequenceNumber)
+		b = b[4+n:]
+	}
+	// SPS, PPS, injected SPS, injected PPS, IDR: strictly increasing.
+	if len(seqs) != 5 {
+		t.Fatalf("got %v", seqs)
+	}
+	for i := 1; i < len(seqs); i++ {
+		if seqs[i] != seqs[i-1]+1 {
+			t.Fatalf("non-monotonic sequence %v", seqs)
+		}
+	}
+}
