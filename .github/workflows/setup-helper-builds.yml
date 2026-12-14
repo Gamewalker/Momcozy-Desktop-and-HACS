@@ -3,6 +3,8 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    # Path filters are not evaluated for tag pushes; every v* tag releases.
+    tags: ['v*']
     paths:
       - 'client/**'
       - 'bridge/**'
@@ -94,3 +96,33 @@ jobs:
           path: release/*
           if-no-files-found: error
           retention-days: 14
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (Node.js 24)
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="v$(sed -n 's/^var VERSION = "\(.*\)"/\1/p' bridge/main.go)"
+          [[ "$TAG" == "$version" ]] || { echo "::error::Tag $TAG does not match bridge/main.go $version"; exit 1; }
+          gh run download "$GITHUB_RUN_ID" -p 'desktop-with-setup-*' -D downloads
+          mkdir dist
+          find downloads -type f -name "momcozy-desktop-$TAG-*" -exec mv {} dist/ \;
+          [[ $(find dist -type f | wc -l) -eq 5 ]] || { echo "::error::Expected 5 packages"; find dist; exit 1; }
+          (cd dist && sha256sum momcozy-desktop-* > SHA256SUMS)
+          notes="docs/releases/$TAG.md"
+          if [[ -f "$notes" ]]; then
+            title="$(head -n1 "$notes" | sed 's/^# *//')"
+            tail -n +2 "$notes" > notes.md
+            gh release create "$TAG" dist/* --verify-tag --title "$title" --notes-file notes.md
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "$TAG" --generate-notes
+          fi
